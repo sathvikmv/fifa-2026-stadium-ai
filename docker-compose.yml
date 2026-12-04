@@ -1,0 +1,132 @@
+version: "3.9"
+
+# ============================================================
+# StadiumIQ — Local Development Stack
+# Usage: docker compose up
+# ============================================================
+
+services:
+
+  # ── Backend API ───────────────────────────────────────────
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: stadiumiq-backend
+    ports:
+      - "8080:8080"
+    environment:
+      - ENVIRONMENT=development
+      - GOOGLE_CLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT}
+      - GOOGLE_APPLICATION_CREDENTIALS=/secrets/sa.json
+      - FIRESTORE_EMULATOR_HOST=firestore-emulator:8200
+      - PUBSUB_EMULATOR_HOST=pubsub-emulator:8085
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-2.5-pro}
+      - LOG_LEVEL=DEBUG
+    volumes:
+      - ./backend:/app
+      - ${GOOGLE_APPLICATION_CREDENTIALS}:/secrets/sa.json:ro
+    depends_on:
+      - firestore-emulator
+      - pubsub-emulator
+    networks:
+      - stadiumiq-net
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ── Command Center (React) ────────────────────────────────
+  command-center:
+    build:
+      context: ./frontend/command-center
+      dockerfile: Dockerfile
+    container_name: stadiumiq-command-center
+    ports:
+      - "3000:3000"
+    environment:
+      - VITE_API_URL=http://localhost:8080
+      - VITE_GOOGLE_MAPS_API_KEY=${GOOGLE_MAPS_API_KEY}
+      - VITE_FIREBASE_API_KEY=${FIREBASE_API_KEY}
+      - VITE_FIREBASE_PROJECT_ID=${FIREBASE_PROJECT_ID}
+    volumes:
+      - ./frontend/command-center:/app
+      - /app/node_modules
+    depends_on:
+      - backend
+    networks:
+      - stadiumiq-net
+    restart: unless-stopped
+
+  # ── Fan App (React PWA) ───────────────────────────────────
+  fan-app:
+    build:
+      context: ./frontend/fan-app
+      dockerfile: Dockerfile
+    container_name: stadiumiq-fan-app
+    ports:
+      - "3001:3001"
+    environment:
+      - VITE_API_URL=http://localhost:8080
+      - VITE_GOOGLE_MAPS_API_KEY=${GOOGLE_MAPS_API_KEY}
+      - VITE_FIREBASE_API_KEY=${FIREBASE_API_KEY}
+      - VITE_FIREBASE_PROJECT_ID=${FIREBASE_PROJECT_ID}
+    volumes:
+      - ./frontend/fan-app:/app
+      - /app/node_modules
+    depends_on:
+      - backend
+    networks:
+      - stadiumiq-net
+    restart: unless-stopped
+
+  # ── Firestore Emulator ────────────────────────────────────
+  firestore-emulator:
+    image: gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators
+    container_name: stadiumiq-firestore
+    command: >
+      gcloud emulators firestore start
+      --host-port=0.0.0.0:8200
+      --project=stadiumiq-dev
+    ports:
+      - "8200:8200"
+    networks:
+      - stadiumiq-net
+
+  # ── Pub/Sub Emulator ──────────────────────────────────────
+  pubsub-emulator:
+    image: gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators
+    container_name: stadiumiq-pubsub
+    command: >
+      gcloud emulators pubsub start
+      --host-port=0.0.0.0:8085
+      --project=stadiumiq-dev
+    ports:
+      - "8085:8085"
+    networks:
+      - stadiumiq-net
+
+  # ── IoT Simulator (dev only) ──────────────────────────────
+  iot-simulator:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.simulator
+    container_name: stadiumiq-iot-sim
+    environment:
+      - PUBSUB_EMULATOR_HOST=pubsub-emulator:8085
+      - GOOGLE_CLOUD_PROJECT=stadiumiq-dev
+      - VENUE_ID=demo_stadium
+      - SIMULATION_SPEED=1.0
+    depends_on:
+      - pubsub-emulator
+    networks:
+      - stadiumiq-net
+
+networks:
+  stadiumiq-net:
+    driver: bridge
+
+volumes:
+  firestore-data:

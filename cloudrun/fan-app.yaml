@@ -1,0 +1,35 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: stadiumiq-fan-app
+  annotations:
+    run.googleapis.com/description: "StadiumIQ Fan PWA — served via nginx"
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "2"
+        autoscaling.knative.dev/maxScale: "100"
+        autoscaling.knative.dev/target: "200"
+        run.googleapis.com/cpu-throttling: "true"
+    spec:
+      containerConcurrency: 200
+      timeoutSeconds: 30
+      containers:
+        - image: gcr.io/PROJECT_ID/stadiumiq-fan-app:latest
+          ports:
+            - containerPort: 3001
+              name: http1
+          resources:
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 3001
+            initialDelaySeconds: 5
+            periodSeconds: 30
+  traffic:
+    - percent: 100
+      latestRevision: true

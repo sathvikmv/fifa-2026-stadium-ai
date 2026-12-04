@@ -1,0 +1,33 @@
+# ── StadiumIQ IoT Simulator ───────────────────────────────────────────────────
+# Lightweight container that generates synthetic sensor data and
+# publishes to Pub/Sub (emulator or real). Used in docker-compose dev stack.
+
+FROM python:3.11-slim
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends curl \
+ && rm -rf /var/lib/apt/lists/*
+
+# Only the packages the simulator needs
+RUN pip install --no-cache-dir \
+        google-cloud-pubsub==2.21.1 \
+        google-cloud-firestore==2.16.0 \
+        python-dotenv==1.0.1 \
+        structlog==24.2.0
+
+COPY app/ ./app/
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app \
+    VENUE_ID=demo_stadium \
+    SIMULATION_SPEED=1.0 \
+    SIMULATION_INTERVAL=30.0
+
+HEALTHCHECK --interval=60s --timeout=5s --retries=3 \
+    CMD python -c "import app.realtime.iot_simulator" || exit 1
+
+CMD ["python", "-m", "app.realtime.iot_simulator", \
+     "--venue", "demo_stadium", \
+     "--speed", "2.0", \
+     "--interval", "30"]

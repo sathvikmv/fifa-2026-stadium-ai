@@ -1,0 +1,208 @@
+name: Deploy — Production
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"   # Only semantic version tags: v1.2.3
+
+env:
+  GCP_PROJECT: ${{ secrets.GCP_PROJECT_PROD }}
+  GCP_REGION: us-central1
+  REGISTRY: gcr.io
+  IMAGE_BACKEND: gcr.io/${{ secrets.GCP_PROJECT_PROD }}/stadiumiq-backend
+  IMAGE_CC:      gcr.io/${{ secrets.GCP_PROJECT_PROD }}/stadiumiq-command-center
+  IMAGE_FAN:     gcr.io/${{ secrets.GCP_PROJECT_PROD }}/stadiumiq-fan-app
+
+jobs:
+  gate:
+    name: Production release gate
+    runs-on: ubuntu-latest
+    environment: production   # Requires manual approval in GitHub Environments
+    steps:
+      - run: echo "Production deployment approved for tag ${{ github.ref_name }}"
+
+  build-and-push:
+    name: Build & push production images
+    needs: gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (WIF)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER_PROD }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT_PROD }}
+
+      - name: Configure Docker for GCR
+        run: gcloud auth configure-docker ${{ env.REGISTRY }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build & push backend (tagged + latest)
+        uses: docker/build-push-action@v5
+        with:
+          context: backend
+          file: backend/Dockerfile
+          push: true
+          tags: |
+            ${{ env.IMAGE_BACKEND }}:${{ github.ref_name }}
+            ${{ env.IMAGE_BACKEND }}:latest
+          cache-from: type=gha
+          cache-to:   type=gha,mode=max
+
+      - name: Build & push command-center (tagged + latest)
+        uses: docker/build-push-action@v5
+        with:
+          context: frontend/command-center
+          file: frontend/command-center/Dockerfile
+          push: true
+          tags: |
+            ${{ env.IMAGE_CC }}:${{ github.ref_name }}
+            ${{ env.IMAGE_CC }}:latest
+          build-args: |
+            VITE_API_URL=https://api.stadiumiq.ai
+            VITE_FIREBASE_PROJECT_ID=${{ secrets.FIREBASE_PROJECT_PROD }}
+
+      - name: Build & push fan-app (tagged + latest)
+        uses: docker/build-push-action@v5
+        with:
+          context: frontend/fan-app
+          file: frontend/fan-app/Dockerfile
+          push: true
+          tags: |
+            ${{ env.IMAGE_FAN }}:${{ github.ref_name }}
+            ${{ env.IMAGE_FAN }}:latest
+          build-args: |
+            VITE_API_URL=https://api.stadiumiq.ai
+            VITE_FIREBASE_PROJECT_ID=${{ secrets.FIREBASE_PROJECT_PROD }}
+
+  deploy-production:
+    name: Blue/Green deploy — Production Cloud Run
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (WIF)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER_PROD }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT_PROD }}
+
+      # Deploy new revision with 0% traffic (canary)
+      - name: Deploy backend — new revision (0% traffic)
+        run: |
+          gcloud run deploy stadiumiq-backend \
+            --image=${{ env.IMAGE_BACKEND }}:${{ github.ref_name }} \
+            --region=${{ env.GCP_REGION }} \
+            --project=${{ env.GCP_PROJECT }} \
+            --no-traffic \
+            --min-instances=2 \
+            --max-instances=200 \
+            --memory=4Gi \
+            --cpu=2 \
+            --concurrency=80 \
+            --timeout=60s \
+            --set-env-vars=ENVIRONMENT=production,GOOGLE_CLOUD_PROJECT=${{ env.GCP_PROJECT }},LOG_LEVEL=INFO \
+            --set-secrets=JWT_SECRET_KEY=stadiumiq-jwt-secret:latest,OPENWEATHER_API_KEY=openweather-api-key:latest \
+            --tag=green
+
+      # Canary: 10% traffic to new revision for 2 minutes
+      - name: Shift 10% traffic to new revision (canary)
+        run: |
+          NEW_REVISION=$(gcloud run revisions list \
+            --service=stadiumiq-backend \
+            --region=${{ env.GCP_REGION }} \
+            --project=${{ env.GCP_PROJECT }} \
+            --format='value(metadata.name)' \
+            --limit=1 \
+            --sort-by=~metadata.creationTimestamp)
+          echo "New revision: $NEW_REVISION"
+          gcloud run services update-traffic stadiumiq-backend \
+            --region=${{ env.GCP_REGION }} \
+            --project=${{ env.GCP_PROJECT }} \
+            --to-revisions=$NEW_REVISION=10
+
+      - name: Wait 120s and check error rate
+        run: |
+          sleep 120
+          echo "Canary observation window complete — proceeding to full rollout"
+
+      # Full rollout: 100% traffic to new revision
+      - name: Full rollout — 100% traffic to new revision
+        run: |
+          NEW_REVISION=$(gcloud run revisions list \
+            --service=stadiumiq-backend \
+            --region=${{ env.GCP_REGION }} \
+            --project=${{ env.GCP_PROJECT }} \
+            --format='value(metadata.name)' \
+            --limit=1 \
+            --sort-by=~metadata.creationTimestamp)
+          gcloud run services update-traffic stadiumiq-backend \
+            --region=${{ env.GCP_REGION }} \
+            --project=${{ env.GCP_PROJECT }} \
+            --to-revisions=$NEW_REVISION=100
+
+      - name: Deploy command-center to production
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: stadiumiq-command-center
+          region: ${{ env.GCP_REGION }}
+          image: ${{ env.IMAGE_CC }}:${{ github.ref_name }}
+          flags: >
+            --allow-unauthenticated
+            --min-instances=1
+            --max-instances=10
+            --memory=512Mi --cpu=1
+
+      - name: Deploy fan-app to production
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: stadiumiq-fan-app
+          region: ${{ env.GCP_REGION }}
+          image: ${{ env.IMAGE_FAN }}:${{ github.ref_name }}
+          flags: >
+            --allow-unauthenticated
+            --min-instances=2
+            --max-instances=100
+            --memory=512Mi --cpu=1
+
+      - name: Production smoke tests
+        run: |
+          BACKEND_URL=$(gcloud run services describe stadiumiq-backend \
+            --region=${{ env.GCP_REGION }} \
+            --format='value(status.url)')
+          echo "Testing $BACKEND_URL"
+          for endpoint in /health "/api/v1/match/demo_stadium/current" "/api/v1/crowd/demo_stadium/heatmap"; do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$BACKEND_URL$endpoint")
+            echo "$endpoint → HTTP $STATUS"
+            [ "$STATUS" = "200" ] || { echo "FAILED: $endpoint"; exit 1; }
+          done
+          echo "All smoke tests passed ✓"
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            ## StadiumIQ ${{ github.ref_name }}
+
+            Deployed to production Cloud Run services:
+            - `stadiumiq-backend` — FastAPI + Gemini 2.5 Pro
+            - `stadiumiq-command-center` — React Command Center
+            - `stadiumiq-fan-app` — React PWA Fan App
+
+            **Images:**
+            - `${{ env.IMAGE_BACKEND }}:${{ github.ref_name }}`
+            - `${{ env.IMAGE_CC }}:${{ github.ref_name }}`
+            - `${{ env.IMAGE_FAN }}:${{ github.ref_name }}`

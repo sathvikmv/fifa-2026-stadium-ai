@@ -1,0 +1,154 @@
+name: Deploy — Staging
+
+on:
+  push:
+    branches: [develop]
+
+env:
+  GCP_PROJECT: ${{ secrets.GCP_PROJECT_STAGING }}
+  GCP_REGION: us-central1
+  REGISTRY: gcr.io
+  IMAGE_BACKEND: gcr.io/${{ secrets.GCP_PROJECT_STAGING }}/stadiumiq-backend
+  IMAGE_CC:      gcr.io/${{ secrets.GCP_PROJECT_STAGING }}/stadiumiq-command-center
+  IMAGE_FAN:     gcr.io/${{ secrets.GCP_PROJECT_STAGING }}/stadiumiq-fan-app
+
+jobs:
+  build-and-push:
+    name: Build & push images to GCR
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      id-token: write   # Workload Identity Federation
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (WIF)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER_STAGING }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT_STAGING }}
+
+      - name: Configure Docker for GCR
+        run: gcloud auth configure-docker ${{ env.REGISTRY }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build & push backend
+        uses: docker/build-push-action@v5
+        with:
+          context: backend
+          file: backend/Dockerfile
+          push: true
+          tags: |
+            ${{ env.IMAGE_BACKEND }}:${{ github.sha }}
+            ${{ env.IMAGE_BACKEND }}:staging-latest
+          cache-from: type=gha
+          cache-to:   type=gha,mode=max
+
+      - name: Build & push command-center
+        uses: docker/build-push-action@v5
+        with:
+          context: frontend/command-center
+          file: frontend/command-center/Dockerfile
+          push: true
+          tags: |
+            ${{ env.IMAGE_CC }}:${{ github.sha }}
+            ${{ env.IMAGE_CC }}:staging-latest
+          build-args: |
+            VITE_API_URL=https://api-staging.stadiumiq.ai
+            VITE_FIREBASE_PROJECT_ID=${{ secrets.FIREBASE_PROJECT_STAGING }}
+          cache-from: type=gha
+          cache-to:   type=gha,mode=max
+
+      - name: Build & push fan-app
+        uses: docker/build-push-action@v5
+        with:
+          context: frontend/fan-app
+          file: frontend/fan-app/Dockerfile
+          push: true
+          tags: |
+            ${{ env.IMAGE_FAN }}:${{ github.sha }}
+            ${{ env.IMAGE_FAN }}:staging-latest
+          build-args: |
+            VITE_API_URL=https://api-staging.stadiumiq.ai
+            VITE_FIREBASE_PROJECT_ID=${{ secrets.FIREBASE_PROJECT_STAGING }}
+          cache-from: type=gha
+          cache-to:   type=gha,mode=max
+
+  deploy-staging:
+    name: Deploy to Cloud Run — Staging
+    needs: build-and-push
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (WIF)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER_STAGING }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT_STAGING }}
+
+      - name: Deploy backend to Cloud Run
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: stadiumiq-backend-staging
+          region: ${{ env.GCP_REGION }}
+          image: ${{ env.IMAGE_BACKEND }}:${{ github.sha }}
+          flags: >
+            --allow-unauthenticated
+            --min-instances=1
+            --max-instances=20
+            --memory=4Gi
+            --cpu=2
+            --timeout=60s
+            --set-env-vars=ENVIRONMENT=staging,GOOGLE_CLOUD_PROJECT=${{ env.GCP_PROJECT }},LOG_LEVEL=INFO
+          secrets: >
+            JWT_SECRET_KEY=stadiumiq-jwt-secret:latest,
+            OPENWEATHER_API_KEY=openweather-api-key:latest
+
+      - name: Deploy command-center to Cloud Run
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: stadiumiq-command-center-staging
+          region: ${{ env.GCP_REGION }}
+          image: ${{ env.IMAGE_CC }}:${{ github.sha }}
+          flags: >
+            --allow-unauthenticated
+            --min-instances=0
+            --max-instances=5
+            --memory=512Mi
+            --cpu=1
+
+      - name: Deploy fan-app to Cloud Run
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: stadiumiq-fan-app-staging
+          region: ${{ env.GCP_REGION }}
+          image: ${{ env.IMAGE_FAN }}:${{ github.sha }}
+          flags: >
+            --allow-unauthenticated
+            --min-instances=0
+            --max-instances=10
+            --memory=512Mi
+            --cpu=1
+
+      - name: Smoke test — backend health
+        run: |
+          BACKEND_URL=$(gcloud run services describe stadiumiq-backend-staging \
+            --region=${{ env.GCP_REGION }} \
+            --format='value(status.url)')
+          echo "Backend URL: $BACKEND_URL"
+          curl --fail --silent --max-time 15 "$BACKEND_URL/health" | python3 -c "
+          import sys, json
+          data = json.load(sys.stdin)
+          assert data['status'] in ('ok','degraded'), f'Unexpected status: {data}'
+          print('Health check passed:', data['status'])
+          "

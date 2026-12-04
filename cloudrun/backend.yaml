@@ -1,0 +1,89 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: stadiumiq-backend
+  annotations:
+    run.googleapis.com/launch-stage: GA
+    run.googleapis.com/description: "StadiumIQ FastAPI backend — Gemini 2.5 Pro + multi-agent system"
+spec:
+  template:
+    metadata:
+      annotations:
+        # Scale config
+        autoscaling.knative.dev/minScale: "2"
+        autoscaling.knative.dev/maxScale: "200"
+        autoscaling.knative.dev/target: "80"
+        # Always-allocated CPU (required for sub-second latency)
+        run.googleapis.com/cpu-throttling: "false"
+        run.googleapis.com/startup-cpu-boost: "true"
+        # Startup probe time
+        run.googleapis.com/startupProbeInitialDelaySeconds: "10"
+    spec:
+      containerConcurrency: 80
+      timeoutSeconds: 60
+      serviceAccountName: stadiumiq-backend-sa@PROJECT_ID.iam.gserviceaccount.com
+
+      containers:
+        - image: gcr.io/PROJECT_ID/stadiumiq-backend:latest
+          name: backend
+
+          ports:
+            - containerPort: 8080
+              name: http1
+
+          resources:
+            limits:
+              cpu: "2"
+              memory: 4Gi
+
+          env:
+            - name: ENVIRONMENT
+              value: production
+            - name: GOOGLE_CLOUD_PROJECT
+              value: PROJECT_ID
+            - name: LOG_LEVEL
+              value: INFO
+            - name: BACKEND_WORKERS
+              value: "4"
+            - name: GEMINI_MODEL
+              value: gemini-2.5-pro
+            - name: VERTEX_AI_LOCATION
+              value: us-central1
+            - name: CORS_ORIGINS
+              value: "https://command.stadiumiq.ai,https://fan.stadiumiq.ai"
+
+          # Secrets from Secret Manager (inject as env vars)
+          - name: JWT_SECRET_KEY
+            valueFrom:
+              secretKeyRef:
+                name: stadiumiq-jwt-secret
+                key: latest
+          - name: OPENWEATHER_API_KEY
+            valueFrom:
+              secretKeyRef:
+                name: openweather-api-key
+                key: latest
+          - name: FIFA_DATA_API_KEY
+            valueFrom:
+              secretKeyRef:
+                name: fifa-data-api-key
+                key: latest
+
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 30
+            failureThreshold: 3
+
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 10
+
+  traffic:
+    - percent: 100
+      latestRevision: true
